@@ -34,6 +34,20 @@ const SCAN_CACHE_STEM: &str = "scan_cache";
 const NON_SESSION_STEMS: [&str; 2] = [CWD_INDEX_STEM, SCAN_CACHE_STEM];
 const DEFAULT_TITLE: &str = "New session";
 const MAX_TITLE_LEN: usize = 60;
+const ELLIPSIS: &str = "…";
+const MIN_PATH_TOKENS: usize = 3;
+const GOAL_PREFIXES: [&str; 6] = [
+    "goal",
+    "task",
+    "objective",
+    "request",
+    "summary",
+    "instructions",
+];
+const TRAILING_CONJUNCTIONS: [&str; 16] = [
+    "and", "or", "but", "nor", "so", "yet", "for", "because", "while", "although", "though",
+    "with", "without", "to", "of", "in",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -328,21 +342,258 @@ pub trait TitleSource {
 }
 
 pub fn generate_title<M: TitleSource>(messages: &[M]) -> String {
-    let first_user_text = messages.iter().find_map(|m| m.first_user_text());
-
-    let Some(text) = first_user_text.map(str::trim).filter(|t| !t.is_empty()) else {
+    let Some(text) = messages.iter().find_map(|m| m.first_user_text()) else {
         return DEFAULT_TITLE.into();
     };
+    let lines = visible_lines(text);
 
-    if text.len() <= MAX_TITLE_LEN {
-        return text.to_string();
+    if let Some(title) = lines.iter().find_map(|line| {
+        let cleaned = clean_line(line)?;
+        title_from_text(goal_body(&cleaned)?)
+    }) {
+        return title;
     }
 
-    let boundary = text.floor_char_boundary(MAX_TITLE_LEN);
-    let truncated = &text[..boundary];
-    match truncated.rfind(' ') {
-        Some(pos) if pos > MAX_TITLE_LEN / 2 => format!("{}…", &truncated[..pos]),
-        _ => format!("{truncated}…"),
+    lines
+        .iter()
+        .filter_map(|line| clean_line(line))
+        .filter(|line| goal_body(line).is_none())
+        .find_map(|line| title_from_text(&line))
+        .unwrap_or_else(|| DEFAULT_TITLE.into())
+}
+
+fn visible_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut in_fence = false;
+    let mut heredoc: Option<&str> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(marker) = heredoc {
+            if trimmed.trim_end_matches(';').trim_matches(['\'', '"']) == marker {
+                heredoc = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(marker) = heredoc_marker(line) {
+            heredoc = Some(marker);
+            continue;
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+fn heredoc_marker(line: &str) -> Option<&str> {
+    let start = line.find("<<")?;
+    let rest = line[start + 2..].trim_start_matches('-').trim_start();
+    let rest = rest.trim_start_matches(['\'', '"']);
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let marker = &rest[..end];
+    (!marker.is_empty()
+        && marker
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+    .then_some(marker)
+}
+
+fn clean_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || is_horizontal_rule(trimmed) || trimmed.starts_with('|') {
+        return None;
+    }
+    let line = trim_markdown_prefix(trimmed);
+    let line = remove_angle_tags(line);
+    let line = strip_urls(&line);
+    let line = collapse_whitespace(&line.replace('`', ""));
+    (!line.is_empty()).then_some(line)
+}
+
+fn is_horizontal_rule(text: &str) -> bool {
+    let text = text.trim();
+    text.chars().count() >= 3 && text.chars().all(|c| matches!(c, '-' | '*' | '_' | '='))
+}
+
+fn trim_markdown_prefix(mut text: &str) -> &str {
+    loop {
+        let before = text;
+        text = text.trim_start_matches(['#', '>', '-', '*', '+']);
+        text = text.trim_start();
+        let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 {
+            let rest = &text[digits..];
+            if rest.starts_with('.') || rest.starts_with(')') {
+                text = rest[1..].trim_start();
+            }
+        }
+        if text == before {
+            return text;
+        }
+    }
+}
+
+fn remove_angle_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<'
+            && chars
+                .peek()
+                .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+        {
+            for c in chars.by_ref() {
+                if c == '>' {
+                    break;
+                }
+            }
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn strip_urls(text: &str) -> String {
+    text.split_whitespace()
+        .filter(|token| !is_url_token(token))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_url_token(token: &str) -> bool {
+    let token =
+        token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !"/:.?&=#%+-_".contains(c));
+    token.starts_with("http://") || token.starts_with("https://") || token.starts_with("www.")
+}
+
+fn is_path_list(text: &str) -> bool {
+    text.split_whitespace()
+        .filter(|token| is_path_token(token))
+        .count()
+        >= MIN_PATH_TOKENS
+}
+
+fn is_path_token(token: &str) -> bool {
+    let token = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'' | '`'
+        )
+    });
+    if token.len() < 3
+        || !token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._~\\-".contains(c))
+    {
+        return false;
+    }
+    let separators = token.matches(['/', '\\']).count();
+    let starts_like_path = token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || token.starts_with("~/");
+    let ends_with_file = token
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| name.contains('.'));
+    starts_like_path || separators >= 2 || (separators == 1 && ends_with_file)
+}
+
+fn goal_body(text: &str) -> Option<&str> {
+    let (label, body) = text.split_once(':')?;
+    GOAL_PREFIXES
+        .iter()
+        .any(|prefix| label.trim().eq_ignore_ascii_case(prefix))
+        .then(|| body.trim())
+}
+
+fn title_from_text(text: &str) -> Option<String> {
+    if is_path_list(text) {
+        return None;
+    }
+    clean_title(first_sentence(text)).map(|title| cap_title(&title))
+}
+
+fn first_sentence(text: &str) -> &str {
+    for (i, ch) in text.char_indices() {
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
+        }
+        let after = &text[i + ch.len_utf8()..];
+        let rest = after.trim_start();
+        let separated = rest.len() < after.len();
+        let ends_here = rest.is_empty()
+            || (separated && (ch != '.' || rest.chars().next().is_some_and(char::is_uppercase)));
+        if ends_here {
+            return text[..i].trim_end();
+        }
+    }
+    text
+}
+
+fn clean_title(text: &str) -> Option<String> {
+    let text = collapse_whitespace(&strip_urls(text));
+    let text = trim_trailing_disfluency(&text);
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn trim_trailing_disfluency(mut text: &str) -> &str {
+    loop {
+        text = text.trim_end_matches(|c: char| c.is_whitespace() || is_trailing_punctuation(c));
+        let Some((start, word)) = last_word(text) else {
+            return text;
+        };
+        if !TRAILING_CONJUNCTIONS
+            .iter()
+            .any(|conjunction| word.eq_ignore_ascii_case(conjunction))
+        {
+            return text;
+        }
+        text = &text[..start];
+    }
+}
+
+fn last_word(text: &str) -> Option<(usize, &str)> {
+    let end = text.trim_end().len();
+    let start = text[..end].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    (start < end).then(|| (start, &text[start..end]))
+}
+
+fn is_trailing_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ',' | ';' | ':' | '!' | '?' | '…' | '-' | '–' | '—' | '"' | '\'' | '`'
+    )
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn cap_title(text: &str) -> String {
+    if text.chars().count() <= MAX_TITLE_LEN {
+        return text.to_string();
+    }
+    let cutoff = text
+        .char_indices()
+        .nth(MAX_TITLE_LEN)
+        .map_or(text.len(), |(i, _)| i);
+    let head = &text[..cutoff];
+    match head.rfind(char::is_whitespace) {
+        Some(pos) if head[..pos].chars().count() >= MAX_TITLE_LEN / 2 => {
+            let body = trim_trailing_disfluency(head[..pos].trim_end());
+            format!("{body}{ELLIPSIS}")
+        }
+        _ => head.trim_end().to_string(),
     }
 }
 
@@ -1271,8 +1522,8 @@ mod tests {
     use super::StoredThinking;
     use super::ThinkingParseError;
     use super::{
-        CWD_INDEX_FILE, DEFAULT_TITLE, MAX_TITLE_LEN, SESSION_VERSION, StoredSubagent, TAIL_BUF,
-        generate_title, json_path, jsonl_path, load_cwd_index, update_cwd_index,
+        CWD_INDEX_FILE, DEFAULT_TITLE, ELLIPSIS, MAX_TITLE_LEN, SESSION_VERSION, StoredSubagent,
+        TAIL_BUF, generate_title, json_path, jsonl_path, load_cwd_index, update_cwd_index,
         write_full_session,
     };
     use super::{SCAN_CACHE_FILE, Session, SessionError, SessionLog, StorageError, TitleSource};
@@ -1289,6 +1540,14 @@ mod tests {
 
     const LEGACY_HEX_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
     const TAMPERED_TITLE: &str = "tampered cached title";
+    const WORKER_BRIEF: &str = "Goal: Implement SDLC #1380. Replace the 22-dataset stale cache with a single scan. Verify: cargo nextest run --workspace.";
+    const WORKER_TITLE: &str = "Implement SDLC #1380";
+    const LONG_PROSE: &str = "This is a very long description of a change that should be capped at a word boundary so the session list stays readable.";
+    const LONG_PROSE_TITLE: &str = "This is a very long description of a change that should be…";
+    const MARKDOWN_PROMPT: &str = "```bash\ncargo build\n```\n# Fix the parser\nDetails here.";
+    const MARKDOWN_TITLE: &str = "Fix the parser";
+    const SHORT_PROMPT: &str = "Fix the login bug";
+    const SHORT_PROMPT_TITLE: &str = "Fix the login bug";
 
     impl TitleSource for Value {
         fn first_user_text(&self) -> Option<&str> {
@@ -1752,20 +2011,25 @@ mod tests {
         assert_eq!(latest.id, session.id);
     }
 
-    #[test_case("short title", "short title" ; "short_passthrough")]
+    #[test_case(SHORT_PROMPT, SHORT_PROMPT_TITLE ; "short_passthrough")]
     #[test_case("", DEFAULT_TITLE ; "empty_defaults")]
     #[test_case(
         "This is a very long title that exceeds the sixty character limit and should be truncated at a word boundary",
         "This is a very long title that exceeds the sixty character…"
         ; "long_truncates_at_word"
     )]
+    #[test_case(WORKER_BRIEF, WORKER_TITLE ; "worker_brief_uses_goal")]
+    #[test_case(LONG_PROSE, LONG_PROSE_TITLE ; "long_prose_caps_at_word")]
+    #[test_case(MARKDOWN_PROMPT, MARKDOWN_TITLE ; "markdown_fence_is_skipped")]
     fn title_extraction(input: &str, expected: &str) {
         let messages: Vec<Value> = if input.is_empty() {
             vec![]
         } else {
             vec![user_message(input)]
         };
-        assert_eq!(generate_title(&messages), expected);
+        let title = generate_title(&messages);
+        assert_eq!(title, expected);
+        assert!(title.chars().count() <= MAX_TITLE_LEN + ELLIPSIS.chars().count());
     }
 
     #[test]
