@@ -23,7 +23,9 @@ pub const DEFAULT_TYPEWRITER_MS_PER_CHAR: u64 = 4;
 pub const DEFAULT_MOUSE_SCROLL_LINES: u32 = 3;
 
 pub const DEFAULT_MAX_CONTINUATION_TURNS: u32 = 3;
-pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
+pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(60);
+pub const DEFAULT_IDLE_COMPACT_PERCENT: u32 = 20;
+pub const DEFAULT_IDLE_COMPACT_SECS: u64 = 300;
 
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_LOW_SPEED_TIMEOUT_SECS: u64 = 120;
@@ -37,6 +39,8 @@ pub const MIN_OUTPUT_BYTES: usize = 1024;
 pub const MIN_OUTPUT_LINES: usize = 10;
 pub const MIN_MAX_CONTINUATION_TURNS: u32 = 1;
 pub const MIN_COMPACTION_BUFFER: u32 = 1_000;
+pub const MIN_COMPACT_PERCENT: u32 = 1;
+pub const MIN_IDLE_COMPACT_SECS: u64 = 10;
 const MAX_COMPACTION_PERCENT: u8 = 99;
 const COMPACTION_BUFFER_EXPECTED: &str =
     r#"a token count (e.g. 12000) or a percent of the context window (e.g. "20%")"#;
@@ -451,6 +455,8 @@ pub struct AgentFileConfig {
     pub max_output_lines: Option<usize>,
     pub max_continuation_turns: Option<u32>,
     pub compaction_buffer: Option<CompactionBuffer>,
+    pub idle_compact_percent: Option<u32>,
+    pub idle_compact_secs: Option<u64>,
 }
 
 impl AgentFileConfig {
@@ -461,7 +467,9 @@ impl AgentFileConfig {
             max_output_bytes,
             max_output_lines,
             max_continuation_turns,
-            compaction_buffer
+            compaction_buffer,
+            idle_compact_percent,
+            idle_compact_secs
         );
     }
 }
@@ -962,8 +970,14 @@ pub struct AgentConfig {
     #[config(default = DEFAULT_MAX_CONTINUATION_TURNS, min = MIN_MAX_CONTINUATION_TURNS, desc = "Max automatic continuation turns")]
     pub max_continuation_turns: u32,
 
-    #[config(default = DEFAULT_COMPACTION_BUFFER, ty = "u32 | string", default_doc = "20%", desc = "Context reserved for compaction: token count or percent of the context window (e.g. \"20%\")")]
+    #[config(default = DEFAULT_COMPACTION_BUFFER, ty = "u32 | string", default_doc = "60%", desc = "Context headroom before auto-compaction: token count or percent of the context window (the default 60% fires at 40% usage)")]
     pub compaction_buffer: CompactionBuffer,
+
+    #[config(default = DEFAULT_IDLE_COMPACT_PERCENT, min = MIN_COMPACT_PERCENT, desc = "Idle compaction only runs when context usage is above this percent of the model's context window")]
+    pub idle_compact_percent: u32,
+
+    #[config(default = DEFAULT_IDLE_COMPACT_SECS, min = MIN_IDLE_COMPACT_SECS, desc = "Compact an idle session after this many seconds")]
+    pub idle_compact_secs: u64,
 
     #[config(skip, default = false)]
     pub no_rtk: bool,
@@ -988,6 +1002,10 @@ impl AgentConfig {
                 .max_continuation_turns
                 .unwrap_or(DEFAULT_MAX_CONTINUATION_TURNS),
             compaction_buffer: file.compaction_buffer.unwrap_or(DEFAULT_COMPACTION_BUFFER),
+            idle_compact_percent: file
+                .idle_compact_percent
+                .unwrap_or(DEFAULT_IDLE_COMPACT_PERCENT),
+            idle_compact_secs: file.idle_compact_secs.unwrap_or(DEFAULT_IDLE_COMPACT_SECS),
             max_turns: None,
             allowed_tools: Vec::new(),
             disabled_tools,
@@ -1866,6 +1884,47 @@ mod tests {
             config.storage.max_log_bytes,
             DEFAULT_MAX_LOG_BYTES_MB * 1024 * 1024
         );
+        assert_eq!(
+            config.agent.compaction_buffer,
+            CompactionBuffer::Percent(60)
+        );
+        assert_eq!(config.agent.idle_compact_percent, 20);
+        assert_eq!(config.agent.idle_compact_secs, 300);
+    }
+
+    #[test]
+    fn idle_compaction_settings_from_file() {
+        let raw = RawConfig {
+            agent: AgentFileConfig {
+                idle_compact_percent: Some(25),
+                idle_compact_secs: Some(120),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = raw.into_config(false).unwrap();
+        assert_eq!(config.agent.idle_compact_percent, 25);
+        assert_eq!(config.agent.idle_compact_secs, 120);
+    }
+
+    #[test]
+    fn merge_idle_compaction_overlay() {
+        let mut base = RawConfig {
+            agent: AgentFileConfig {
+                idle_compact_secs: Some(60),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let overlay = RawConfig {
+            agent: AgentFileConfig {
+                idle_compact_secs: Some(90),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        base.merge(overlay);
+        assert_eq!(base.agent.idle_compact_secs, Some(90));
     }
 
     #[test]
@@ -1992,6 +2051,19 @@ mod tests {
         match field {
             "max_output_bytes" => config.max_output_bytes = value,
             "max_output_lines" => config.max_output_lines = value,
+            _ => unreachable!(),
+        }
+        let err = config.validate().unwrap_err();
+        assert!(matches!(err, ConfigError::BelowMinimum { field: f, .. } if f == field));
+    }
+
+    #[test_case("idle_compact_percent", 0 ; "idle_compact_zero")]
+    #[test_case("idle_compact_secs", 0 ; "idle_secs_zero")]
+    fn validate_rejects_invalid_compaction_timing(field: &str, value: u64) {
+        let mut config = AgentConfig::default();
+        match field {
+            "idle_compact_percent" => config.idle_compact_percent = value as u32,
+            "idle_compact_secs" => config.idle_compact_secs = value,
             _ => unreachable!(),
         }
         let err = config.validate().unwrap_err();

@@ -810,7 +810,7 @@ mod tests {
     }
 
     #[test_case(true,  170_000, true  ; "enabled_and_over_threshold")]
-    #[test_case(true,  150_000, false ; "enabled_but_below_threshold")]
+    #[test_case(true,   79_999, false ; "enabled_but_below_threshold")]
     #[test_case(false, 170_000, false ; "disabled_even_over_threshold")]
     fn try_auto_compact_behavior(enabled: bool, context_size: u32, expected: bool) {
         smol::block_on(async {

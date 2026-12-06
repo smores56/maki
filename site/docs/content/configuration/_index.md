@@ -93,7 +93,9 @@ How many lines of output to show per tool in the UI. All values are `usize` with
 | `max_output_bytes` | usize | `51200` | 1024 | Max tool output size (bytes) |
 | `max_output_lines` | usize | `2000` | 10 | Max tool output lines |
 | `max_continuation_turns` | u32 | `3` | 1 | Max automatic continuation turns |
-| `compaction_buffer` | u32 \| string | `20%` | - | Context reserved for compaction: token count or percent of the context window (e.g. "20%") |
+| `compaction_buffer` | u32 \| string | `60%` | - | Context headroom before auto-compaction: token count or percent of the context window (the default 60% fires at 40% usage) |
+| `idle_compact_percent` | u32 | `20` | 1 | Idle compaction only runs when context usage is above this percent of the model's context window |
+| `idle_compact_secs` | u64 | `300` | 10 | Compact an idle session after this many seconds |
 
 ### `provider`
 

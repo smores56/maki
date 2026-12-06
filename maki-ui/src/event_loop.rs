@@ -8,7 +8,7 @@
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use color_eyre::Result;
@@ -19,7 +19,7 @@ use crossterm::event::{
 };
 use maki_agent::command::CustomCommand;
 use maki_agent::permissions::PermissionManager;
-use maki_agent::{AgentConfig, CancelToken, McpCommand, McpConfigErrors, McpHandle, mcp};
+use maki_agent::{AgentConfig, CancelToken, McpCommand, McpConfigErrors, McpHandle, agent, mcp};
 use maki_config::UiConfig;
 use maki_lua::{
     EventHandle, HintReader, KeymapReader, LuaCommandReader, SessionReply, SessionRequest, UiAction,
@@ -119,6 +119,8 @@ struct SessionRuntime {
     shell_tx: flume::Sender<ShellEvent>,
     shell_rx: flume::Receiver<ShellEvent>,
     last_status: SessionStatus,
+    last_activity: Instant,
+    idle_compact_fired: bool,
 }
 
 impl SessionRuntime {
@@ -193,6 +195,8 @@ impl SpawnCtx {
             shell_tx,
             shell_rx,
             last_status: SessionStatus::Idle,
+            last_activity: Instant::now(),
+            idle_compact_fired: false,
         }
     }
 }
@@ -206,6 +210,7 @@ pub(crate) struct EventLoop<'t> {
     warn_rx: flume::Receiver<String>,
     warn_tx: flume::Sender<String>,
     ui_action_rx: Option<flume::Receiver<UiAction>>,
+    idle_compaction_enabled: bool,
     _model_fetch_task: smol::Task<()>,
 }
 
@@ -225,6 +230,17 @@ struct BackgroundModels {
     warn_rx: flume::Receiver<String>,
     warn_tx: flume::Sender<String>,
     task: smol::Task<()>,
+}
+
+fn idle_compact_due(
+    config: &AgentConfig,
+    context_size: u32,
+    context_window: u32,
+    idle_for: Duration,
+) -> bool {
+    idle_for >= Duration::from_secs(config.idle_compact_secs)
+        && u64::from(context_size) * 100
+            > u64::from(context_window) * u64::from(config.idle_compact_percent)
 }
 
 fn merge_batch(
@@ -399,6 +415,7 @@ impl<'t> EventLoop<'t> {
             warn_rx: bg.warn_rx,
             warn_tx: bg.warn_tx,
             ui_action_rx,
+            idle_compaction_enabled: agent::auto_compact_enabled(),
             _model_fetch_task: bg.task,
         })
     }
@@ -426,6 +443,7 @@ impl<'t> EventLoop<'t> {
                 break Err(e.into());
             }
 
+            self.maybe_idle_compact();
             if let Some(i) = self
                 .sessions
                 .iter()
@@ -511,8 +529,43 @@ impl<'t> EventLoop<'t> {
     }
 
     fn handle_agent(&mut self, idx: usize, envelope: Box<maki_agent::Envelope>) {
+        self.sessions[idx].last_activity = Instant::now();
         let actions = self.sessions[idx].app.update(Msg::Agent(envelope));
         self.dispatch(idx, actions);
+    }
+
+    fn maybe_idle_compact(&mut self) {
+        if !self.idle_compaction_enabled {
+            return;
+        }
+        let now = Instant::now();
+        let config = &self.ctx.config;
+        for rt in &mut self.sessions {
+            if rt.idle_compact_fired
+                || rt.app.status == Status::Streaming
+                || rt.app.awaiting_input()
+                || rt.app.is_animating()
+            {
+                continue;
+            }
+            if !idle_compact_due(
+                config,
+                rt.app.state.context_size,
+                rt.app.state.model.context_window,
+                now.duration_since(rt.last_activity),
+            ) {
+                continue;
+            }
+            rt.idle_compact_fired = true;
+            let run_id = rt.app.run_id;
+            rt.handles.queue.push(QueueItem::Compact { run_id });
+        }
+    }
+
+    fn touch_session(&mut self, idx: usize) {
+        let rt = &mut self.sessions[idx];
+        rt.last_activity = Instant::now();
+        rt.idle_compact_fired = false;
     }
 
     fn drain_channels(&mut self) -> Result<()> {
@@ -782,7 +835,10 @@ impl<'t> EventLoop<'t> {
         while let Some(ev) = pending.take() {
             let (msg, leftover) = self.translate(ev);
             if let Some(msg) = msg {
-                let actions = self.sessions[self.focused].app.update(msg);
+                let rt = &mut self.sessions[self.focused];
+                rt.last_activity = Instant::now();
+                rt.idle_compact_fired = false;
+                let actions = rt.app.update(msg);
                 self.dispatch(self.focused, actions);
             }
             pending = leftover;
@@ -888,6 +944,8 @@ impl<'t> EventLoop<'t> {
         match action {
             Action::SendMessage(input) => {
                 let rt = &mut self.sessions[idx];
+                rt.last_activity = Instant::now();
+                rt.idle_compact_fired = false;
                 let mut input = *input;
                 input.preamble = rt.app.shell.drain_results();
                 let run_id = rt.app.run_id;
@@ -912,9 +970,11 @@ impl<'t> EventLoop<'t> {
                     .try_send(AgentCommand::CancelSubagent { tool_use_id });
             }
             Action::NewSession => {
+                self.touch_session(idx);
                 self.respawn_agent(idx, Vec::new());
             }
             Action::LoadSession(loaded) => {
+                self.touch_session(idx);
                 let loaded = *loaded;
                 if loaded.model_spec != self.ctx.model_slot.load().model.spec()
                     && let Ok(mut new_model) = Model::from_spec(&loaded.model_spec)
@@ -943,6 +1003,8 @@ impl<'t> EventLoop<'t> {
             }
             Action::Compact => {
                 let rt = &mut self.sessions[idx];
+                rt.last_activity = Instant::now();
+                rt.idle_compact_fired = true;
                 let run_id = rt.app.run_id;
                 rt.handles.queue.push(QueueItem::Compact { run_id });
             }
@@ -1109,5 +1171,40 @@ fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
         lines as i32
     } else {
         -(lines as i32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case(40_000, 300, false ; "at_20_percent_floor")]
+    #[test_case(40_001, 300, true  ; "above_20_percent_floor")]
+    #[test_case(41_000, 299, false ; "before_idle_interval")]
+    #[test_case(41_000, 300, true  ; "at_idle_interval")]
+    fn idle_compact_timer(context_size: u32, idle_secs: u64, expected: bool) {
+        assert_eq!(
+            idle_compact_due(
+                &AgentConfig::default(),
+                context_size,
+                200_000,
+                Duration::from_secs(idle_secs),
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn idle_compact_uses_configured_thresholds() {
+        let config = AgentConfig {
+            idle_compact_percent: 50,
+            idle_compact_secs: 10,
+            ..Default::default()
+        };
+        let idle = Duration::from_secs(config.idle_compact_secs);
+        assert!(!idle_compact_due(&config, 100_000, 200_000, idle));
+        assert!(idle_compact_due(&config, 100_001, 200_000, idle));
     }
 }

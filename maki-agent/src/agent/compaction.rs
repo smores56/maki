@@ -212,7 +212,7 @@ fn truncate_oldest_round(messages: &mut Vec<Message>) {
     }
 }
 
-pub(super) fn auto_compact_enabled() -> bool {
+pub fn auto_compact_enabled() -> bool {
     env::var("MAKI_DISABLE_AUTOCOMPACT")
         .map(|v| v != "1" && v != "true")
         .unwrap_or(true)
@@ -327,14 +327,14 @@ mod tests {
         });
     }
 
-    #[test_case(159_999, 0,       0,       0,      200_000, false ; "below_threshold")]
-    #[test_case(160_000, 0,       0,       0,      200_000, true  ; "at_threshold")]
+    #[test_case(79_999,  0,       0,       0,      200_000, false ; "below_40_percent")]
+    #[test_case(80_000,  0,       0,       0,      200_000, true  ; "at_40_percent")]
     #[test_case(100,     0,       0,       0,      100,     true  ; "tiny_context_window")]
     #[test_case(5_000,   165_000, 10_000,  0,      200_000, true  ; "cached_tokens_count_toward_overflow")]
     #[test_case(100_000, 0,       0,       80_000, 200_000, true  ; "output_tokens_count_toward_overflow")]
     #[test_case(262_144, 0,       0,       0,      262_144, true  ; "equal_context_and_max_output")]
-    #[test_case(51_199,  0,       0,       0,      64_000,  false ; "small_window_below_scaled_threshold")]
-    #[test_case(51_200,  0,       0,       0,      64_000,  true  ; "small_window_at_scaled_threshold")]
+    #[test_case(25_599,  0,       0,       0,      64_000,  false ; "small_window_below_scaled_threshold")]
+    #[test_case(25_600,  0,       0,       0,      64_000,  true  ; "small_window_at_scaled_threshold")]
     fn overflow_detection(
         input: u32,
         cache_read: u32,
