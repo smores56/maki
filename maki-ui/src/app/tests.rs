@@ -1549,6 +1549,60 @@ fn reload_leaves_empty_session_unpersisted_on_disk() {
 }
 
 #[test]
+fn reload_config_applies_changed_safe_setting() {
+    let mut app = test_app();
+    let ui_config = UiConfig {
+        show_thinking: false,
+        flash_duration_ms: 4321,
+        ..UiConfig::default()
+    };
+
+    assert!(app.reload_config(Ok(ui_config)));
+
+    assert!(!app.ui_config.show_thinking);
+    assert_eq!(app.ui_config.flash_duration_ms, 4321);
+    assert_eq!(app.status_bar.flash_duration, Duration::from_millis(4321));
+}
+
+#[test]
+fn reload_config_command_dispatches_action() {
+    let mut app = test_app();
+    let actions = app.execute_command(cmd("/reload-config"));
+    assert!(matches!(actions.as_slice(), [Action::ReloadConfig]));
+}
+
+#[test]
+fn reload_config_invalid_leaves_running_config_untouched() {
+    let mut app = test_app();
+    let before = app.ui_config;
+
+    assert!(!app.reload_config(Err("bad init.lua: boom".into())));
+
+    assert_eq!(app.ui_config.flash_duration_ms, before.flash_duration_ms);
+    assert_eq!(app.ui_config.show_thinking, before.show_thinking);
+    let flash = app.status_bar.flash_text().unwrap();
+    assert!(flash.starts_with("config reload failed"), "{flash}");
+    assert!(flash.contains("boom"), "{flash}");
+}
+
+#[test]
+fn reload_config_leaves_queued_turn_intact() {
+    let mut app = test_app();
+    app.queue_and_notify(queued_msg("queued turn"));
+    let session_id = app.state.session.id;
+    let ui_config = UiConfig {
+        show_thinking: false,
+        ..UiConfig::default()
+    };
+
+    assert!(app.reload_config(Ok(ui_config)));
+
+    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.queue.text_messages(), vec!["queued turn".to_string()]);
+    assert_eq!(app.state.session.id, session_id);
+}
+
+#[test]
 fn yolo_toggle() {
     let mut app = test_app();
     assert!(!app.permissions.is_yolo());

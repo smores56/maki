@@ -208,6 +208,7 @@ pub enum Action {
     EditInputInEditor,
     Btw(String),
     Suspend,
+    ReloadConfig,
 }
 
 const ERROR_DISPLAY: Duration = Duration::from_secs(5);

@@ -42,6 +42,10 @@ impl BtwModal {
         }
     }
 
+    pub fn set_speed(&mut self, ms_per_char: u64) {
+        self.answer.set_speed(ms_per_char);
+    }
+
     pub fn open(&mut self, question: &str, rx: flume::Receiver<BtwEvent>) {
         self.close();
         self.open = true;

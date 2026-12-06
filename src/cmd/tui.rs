@@ -84,6 +84,18 @@ fn load_config(plugin_host: &PluginHost, cli: &Cli, cwd: &Path) -> Result<Config
     Ok(config)
 }
 
+/// Re-read config in an isolated runtime, so re-running init.lua cannot touch
+/// the live Lua runtime, plugin registry, or an in-flight turn.
+fn reload_config(cli: &Cli, cwd: &Path) -> Result<Config, String> {
+    let plugin_host = if cli.no_plugins {
+        PluginHost::disabled()
+    } else {
+        PluginHost::with_jit(Arc::new(ToolRegistry::new()), !cli.no_jit)
+            .map_err(|e| format!("{e:#}"))?
+    };
+    load_config(&plugin_host, cli, cwd).map_err(|e| format!("{e:#}"))
+}
+
 fn config_or_fallback(
     loaded: Result<Config>,
     fallback: Option<Config>,
@@ -284,6 +296,9 @@ pub fn run(mut cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    let mut initial_prompt = read_initial_prompt(cli.initial_prompt.take())?;
+    let cli = Arc::new(cli);
+
     let cwd_str = cwd.to_string_lossy().into_owned();
     let mut tabs = vec![resolve_session(
         cli.continue_session,
@@ -294,7 +309,6 @@ pub fn run(mut cli: Cli) -> Result<()> {
     )?];
     let mut focused = 0;
     let mut warnings: Vec<String> = Vec::new();
-    let mut initial_prompt = read_initial_prompt(cli.initial_prompt.take())?;
 
     loop {
         for session in &mut tabs {
@@ -311,6 +325,15 @@ pub fn run(mut cli: Cli) -> Result<()> {
             stack.model.clone()
         } else {
             Model::from_spec(&focused_tab.model).unwrap_or_else(|_| stack.model.clone())
+        };
+
+        let config_loader: maki_ui::ConfigLoader = {
+            let cli = Arc::clone(&cli);
+            let base_cwd = cwd.clone();
+            Box::new(move || {
+                let cwd = env::current_dir().unwrap_or_else(|_| base_cwd.clone());
+                reload_config(&cli, &cwd).map(|config| config.ui)
+            })
         };
 
         let outcome = maki_ui::run(
@@ -336,6 +359,7 @@ pub fn run(mut cli: Cli) -> Result<()> {
                 hint_reader: stack.plugin_host.hint_reader(),
                 ui_action_rx: stack.plugin_host.ui_action_rx(),
                 lua_event_handle: stack.plugin_host.event_handle(),
+                config_loader,
             },
             initial_prompt.take(),
         )

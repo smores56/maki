@@ -112,6 +112,11 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         description: "Reload plugins and config",
         max_args: 0,
     },
+    BuiltinCommand {
+        name: "/reload-config",
+        description: "Reload UI config in place (plugin and agent changes need /reload)",
+        max_args: 0,
+    },
 ];
 
 pub struct ParsedCommand {

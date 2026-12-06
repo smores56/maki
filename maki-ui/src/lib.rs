@@ -36,7 +36,7 @@ use maki_storage::id::MakiId;
 pub type AppSession = maki_storage::sessions::Session<Message, TokenUsage, ToolOutput>;
 
 pub(crate) use agent::AgentCommand;
-pub use event_loop::EventLoopParams;
+pub use event_loop::{ConfigLoader, EventLoopParams};
 
 /// How a UI generation ended. On `Reload`, each tab is its saved session id,
 /// or `None` for an empty tab, so the caller can reopen everything from disk.

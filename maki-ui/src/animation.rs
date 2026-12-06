@@ -60,6 +60,10 @@ impl Typewriter {
         }
     }
 
+    pub fn set_speed(&mut self, ms_per_char: u64) {
+        self.ms_per_char = ms_per_char;
+    }
+
     pub fn push(&mut self, text: &str) {
         self.buffer.push_str(text);
         self.tick();

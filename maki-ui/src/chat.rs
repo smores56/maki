@@ -62,6 +62,10 @@ impl Chat {
         }
     }
 
+    pub(crate) fn apply_ui_config(&mut self, ui_config: UiConfig) {
+        self.messages_panel.apply_ui_config(ui_config);
+    }
+
     pub fn set_pending_turn_usage(&mut self, usage: String) {
         self.pending_turn_usage = Some(usage);
     }

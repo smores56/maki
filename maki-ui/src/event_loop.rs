@@ -61,6 +61,8 @@ pub(crate) struct ShutdownReport {
     pub focused: usize,
 }
 
+pub type ConfigLoader = Box<dyn Fn() -> Result<UiConfig, String>>;
+
 pub struct EventLoopParams {
     pub model: Model,
     pub needs_login: bool,
@@ -80,6 +82,7 @@ pub struct EventLoopParams {
     pub hint_reader: HintReader,
     pub ui_action_rx: Option<flume::Receiver<UiAction>>,
     pub lua_event_handle: Option<EventHandle>,
+    pub config_loader: ConfigLoader,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,6 +209,7 @@ pub(crate) struct EventLoop<'t> {
     warn_rx: flume::Receiver<String>,
     warn_tx: flume::Sender<String>,
     ui_action_rx: Option<flume::Receiver<UiAction>>,
+    config_loader: ConfigLoader,
     _model_fetch_task: smol::Task<()>,
 }
 
@@ -325,6 +329,7 @@ impl<'t> EventLoop<'t> {
             hint_reader,
             ui_action_rx,
             lua_event_handle,
+            config_loader,
         } = params;
 
         static PROCESS_WARMUP: std::sync::Once = std::sync::Once::new();
@@ -399,6 +404,7 @@ impl<'t> EventLoop<'t> {
             warn_rx: bg.warn_rx,
             warn_tx: bg.warn_tx,
             ui_action_rx,
+            config_loader,
             _model_fetch_task: bg.task,
         })
     }
@@ -997,6 +1003,17 @@ impl<'t> EventLoop<'t> {
             }
             Action::RefreshModels => self.refresh_models(),
             Action::RefreshUsage => self.refresh_usage(),
+            Action::ReloadConfig => self.reload_config(),
+        }
+    }
+
+    fn reload_config(&mut self) {
+        let loaded = (self.config_loader)();
+        if let Ok(ui_config) = &loaded {
+            self.ctx.ui_config = *ui_config;
+        }
+        for rt in &mut self.sessions {
+            rt.app.reload_config(loaded.clone());
         }
     }
 

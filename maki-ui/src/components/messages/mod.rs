@@ -131,6 +131,28 @@ impl MessagesPanel {
         }
     }
 
+    pub(crate) fn apply_ui_config(&mut self, ui_config: UiConfig) {
+        let show_thinking_changed = self.show_thinking != ui_config.show_thinking;
+        let tool_lines_changed = self.tool_output_lines != ui_config.tool_output_lines;
+        self.tool_output_lines = ui_config.tool_output_lines;
+        self.streaming_thinking
+            .set_speed(ui_config.typewriter_ms_per_char);
+        self.streaming_text
+            .set_speed(ui_config.typewriter_ms_per_char);
+        if show_thinking_changed {
+            self.show_thinking = ui_config.show_thinking;
+            for msg in &mut self.messages {
+                if matches!(msg.role, DisplayRole::Thinking) {
+                    msg.thinking_collapsed = !self.show_thinking;
+                }
+            }
+        }
+        if show_thinking_changed || tool_lines_changed {
+            self.cache.clear();
+        }
+        self.thinking_collapsed = !self.show_thinking;
+    }
+
     pub fn set_restore_channel(
         &mut self,
         event_handle: Option<EventHandle>,

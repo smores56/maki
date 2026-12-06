@@ -87,6 +87,9 @@ const FAST_ON_MSG: &str = "Fast mode: on";
 const FAST_OFF_MSG: &str = "Fast mode: off";
 const WORKFLOW_ON_MSG: &str = "Workflow mode: on";
 const WORKFLOW_OFF_MSG: &str = "Workflow mode: off";
+const RELOAD_CONFIG_OK: &str =
+    "Config reloaded (UI settings only; /reload for plugin and agent changes)";
+const RELOAD_CONFIG_FAILED: &str = "config reload failed";
 const IMPLEMENT_MSG_PREFIX: &str = "Implement the plan";
 const IMPLEMENT_PARALLEL_HINT: &str = "Use batch+task to parallelize, assign each subagent a separate module and restrict its tests to that module to avoid interference.";
 
@@ -279,6 +282,31 @@ impl App {
     pub(crate) fn update_model(&mut self, model: &Model) {
         self.state.update_model(model);
         persist_model(&self.storage, &self.state.session.model);
+    }
+
+    pub(crate) fn apply_ui_config(&mut self, ui_config: UiConfig) {
+        self.ui_config = ui_config;
+        scrollbar::set_enabled(ui_config.scrollbar);
+        self.status_bar.flash_duration = ui_config.flash_duration();
+        self.btw_modal.set_speed(ui_config.typewriter_ms_per_char);
+        for chat in &mut self.chats {
+            chat.apply_ui_config(ui_config);
+        }
+    }
+
+    pub(crate) fn reload_config(&mut self, loaded: Result<UiConfig, String>) -> bool {
+        match loaded {
+            Ok(ui_config) => {
+                self.apply_ui_config(ui_config);
+                self.flash(RELOAD_CONFIG_OK.into());
+                true
+            }
+            Err(e) => {
+                let e = e.replace('\n', " ");
+                self.flash(format!("{RELOAD_CONFIG_FAILED}: {e}"));
+                false
+            }
+        }
     }
 
     pub(crate) fn record_recent_model(&mut self, spec: &str) {
@@ -1250,6 +1278,7 @@ impl App {
             }
             "/exit" => self.quit(),
             "/reload" => self.quit_with(ExitRequest::Reload),
+            "/reload-config" => vec![Action::ReloadConfig],
             name if name.starts_with("/project:") || name.starts_with("/user:") => {
                 self.execute_custom_command(name, &cmd.args)
             }

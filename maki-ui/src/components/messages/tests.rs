@@ -9,6 +9,25 @@ use maki_agent::{
 use ratatui::backend::TestBackend;
 use test_case::test_case;
 
+#[test]
+fn apply_ui_config_updates_thinking_and_output_lines() {
+    let mut panel = MessagesPanel::new(UiConfig::default());
+    let tool_output_lines = ToolOutputLines {
+        bash: 9,
+        ..ToolOutputLines::default()
+    };
+
+    panel.apply_ui_config(UiConfig {
+        show_thinking: false,
+        tool_output_lines,
+        ..UiConfig::default()
+    });
+
+    assert!(!panel.show_thinking);
+    assert!(panel.thinking_collapsed);
+    assert_eq!(panel.tool_output_lines.bash, 9);
+}
+
 fn snap_line(text: &str) -> SnapshotLine {
     SnapshotLine {
         spans: vec![SnapshotSpan {
